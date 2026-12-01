@@ -1012,6 +1012,8 @@ class StockCountItemSerializer(serializers.ModelSerializer):
 class StockCountSerializer(serializers.ModelSerializer):
     branch_name = serializers.CharField(source="branch.name", read_only=True)
     items = StockCountItemSerializer(many=True)
+    auditor_name = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    auto_reconcile = serializers.BooleanField(write_only=True, required=False, default=True)
 
     class Meta:
         model = StockCount
@@ -1020,6 +1022,8 @@ class StockCountSerializer(serializers.ModelSerializer):
             "branch",
             "branch_name",
             "count_date",
+            "auditor_name",
+            "auto_reconcile",
             "notes",
             "items_counted",
             "discrepancies_count",
@@ -1042,10 +1046,17 @@ class StockCountSerializer(serializers.ModelSerializer):
     @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop("items", [])
+        auditor_name = validated_data.pop("auditor_name", "").strip()
+        validated_data.pop("auto_reconcile", True)
+
         branch = validated_data["branch"]
         count_date = validated_data.get("count_date") or date.today()
-        notes = validated_data.get("notes", "")
+        notes = (validated_data.get("notes") or "").strip()
+        if auditor_name and auditor_name not in notes:
+            notes = f"{notes} (Auditor: {auditor_name})".strip() if notes else f"Auditor: {auditor_name}"
+        validated_data["notes"] = notes
 
+        user = _get_request_user(self)
         stock_count = StockCount.objects.create(**validated_data)
 
         items_counted = 0
@@ -1056,17 +1067,24 @@ class StockCountSerializer(serializers.ModelSerializer):
         for row in items_data:
             item_obj = row.get("item")
             if not item_obj and row.get("item_id"):
-                item_obj = Item.objects.get(pk=row["item_id"])
+                item_obj = Item.objects.filter(pk=row["item_id"]).first()
             if not item_obj:
                 continue
 
-            branch_stock, _ = BranchStock.objects.select_for_update().get_or_create(
+            pricing, _ = BranchItemPricing.objects.select_for_update().get_or_create(
                 branch=branch,
                 item=item_obj,
-                defaults={"quantity": ZERO},
+                defaults={
+                    "opening_stock": 0,
+                    "opening_stock_unit_cost_price": ZERO,
+                    "unit_cost_price": ZERO,
+                    "unit_retail_price": ZERO,
+                    "remaining_stock": 0,
+                },
             )
 
-            sys_qty = Decimal(str(row.get("system_stock") if row.get("system_stock") is not None else branch_stock.quantity))
+            raw_sys = row.get("system_stock")
+            sys_qty = Decimal(str(raw_sys if raw_sys is not None else (pricing.remaining_stock or 0)))
             phys_qty = Decimal(str(row.get("physical_count", ZERO)))
             variance = phys_qty - sys_qty
 
@@ -1082,24 +1100,36 @@ class StockCountSerializer(serializers.ModelSerializer):
             if variance != ZERO:
                 discrepancies_count += 1
                 if variance < ZERO:
-                    total_shortage += variance  # negative value, e.g. -659.25
+                    total_shortage += variance
                 else:
-                    total_surplus += variance   # positive value, e.g. +215
+                    total_surplus += variance
 
-                # Reconcile actual stock balance to match physical count
-                branch_stock.quantity = phys_qty
-                branch_stock.save(update_fields=["quantity"])
+                # Reconcile BranchItemPricing stock balance to match physical count
+                pricing.remaining_stock = int(round(float(phys_qty)))
+                pricing.save(update_fields=["remaining_stock"])
 
-                # Log StockMovement audit entry if StockMovement exists in your project
-                if "StockMovement" in globals():
-                    StockMovement.objects.create(
-                        branch=branch,
-                        item=item_obj,
-                        movement_type="ADJUSTMENT",
-                        quantity_change=variance,
-                        reference=f"STOCK-COUNT-{stock_count.id}",
-                        notes=notes or f"Stock take reconciliation ({count_date})",
-                    )
+                # Log StockMovement audit entry using project's StockMovement fields
+                movement_type = (
+                    StockMovement.MovementType.ADJUSTMENT_IN
+                    if variance > ZERO
+                    else StockMovement.MovementType.ADJUSTMENT_OUT
+                )
+                sm_kwargs = {
+                    "branch": branch,
+                    "item": item_obj,
+                    "movement_type": movement_type,
+                    "quantity": abs(variance),
+                    "unit_cost_price": _money(pricing.unit_cost_price),
+                }
+                if user:
+                    sm_kwargs["created_by"] = user
+                sm_field_names = {f.name for f in StockMovement._meta.get_fields()}
+                if "reference" in sm_field_names:
+                    sm_kwargs["reference"] = f"STOCK-COUNT-{stock_count.id}"
+                if "notes" in sm_field_names:
+                    sm_kwargs["notes"] = notes or f"Stock take reconciliation ({count_date})"
+
+                StockMovement.objects.create(**sm_kwargs)
 
         stock_count.items_counted = items_counted
         stock_count.discrepancies_count = discrepancies_count
