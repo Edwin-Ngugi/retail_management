@@ -40,6 +40,8 @@ from .models import (
     Supplier,
     SupplierPayment,
     OtherReceipt,
+    StockCount,
+    StockCountItem,
     SupplierReturn,
     recalculate_wac_sales_cost,
 )
@@ -1035,6 +1037,27 @@ class CreditRepaymentSplitAdmin(admin.ModelAdmin):
             return getattr(obj.repayment.customer, "name", "-")
         return "-"
 
+class StockCountItemInline(admin.TabularInline):
+    model = StockCountItem
+    extra = 0
+    readonly_fields = ("item", "system_stock", "physical_count", "variance")
+
+
+@admin.register(StockCount)
+class StockCountAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "count_date",
+        "branch",
+        "items_counted",
+        "discrepancies_count",
+        "total_shortage",
+        "total_surplus",
+        "created_by",
+    )
+    list_filter = ("branch", "count_date")
+    search_fields = ("branch__name", "notes")
+    inlines = [StockCountItemInline]
 
 # =============================================================================
 # RETURNS, DAMAGES, EXPENSES & REPORTS

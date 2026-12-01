@@ -31,6 +31,7 @@ from .views import (
     VerifyOTPAndResetPassword,
     OtherReceiptViewSet,
     AdminAuthViewSet,
+    StockCountViewSet,
     DetailedSalesAnalysisViewSet,
     PurchaseAnalyticsViewSet,
 
@@ -76,6 +77,8 @@ router.register(r'management-reports', ManagementReportsViewSet, basename='manag
 router.register(r'user-permissions', UserPermissionViewSet, basename='user-permissions')
 
 router.register(r'admin-auth', AdminAuthViewSet, basename='admin-auth')
+
+router.register(r"stock-counts", StockCountViewSet, basename="stock-counts")
 
 urlpatterns = [
     # Unified Authentication & JWT (Handles both /login/ and /auth/login/)

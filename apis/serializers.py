@@ -35,6 +35,8 @@ from stocks.models import (
     StockMovement,
     OtherReceipt,
     StockTransfer,
+    StockCount,
+    StockCountItem,
     Supplier,
     SupplierReturn,
     generate_receipt_number,
@@ -986,6 +988,132 @@ class BranchItemPricingSerializer(serializers.ModelSerializer):
             raise _validation_error(e)
         except IntegrityError as e:
             raise _integrity_error(e)
+
+class StockCountItemSerializer(serializers.ModelSerializer):
+    item_id = serializers.IntegerField(write_only=True, required=False)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+    item_code = serializers.CharField(source="item.code", read_only=True)
+
+    class Meta:
+        model = StockCountItem
+        fields = [
+            "id",
+            "item",
+            "item_id",
+            "item_name",
+            "item_code",
+            "system_stock",
+            "physical_count",
+            "variance",
+        ]
+        extra_kwargs = {"item": {"required": False}}
+
+
+class StockCountSerializer(serializers.ModelSerializer):
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    items = StockCountItemSerializer(many=True)
+
+    class Meta:
+        model = StockCount
+        fields = [
+            "id",
+            "branch",
+            "branch_name",
+            "count_date",
+            "notes",
+            "items_counted",
+            "discrepancies_count",
+            "total_shortage",
+            "total_surplus",
+            "items",
+            "created_by",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "items_counted",
+            "discrepancies_count",
+            "total_shortage",
+            "total_surplus",
+            "created_by",
+            "created_at",
+        ]
+
+    @transaction.atomic
+    def create(self, validated_data):
+        items_data = validated_data.pop("items", [])
+        branch = validated_data["branch"]
+        count_date = validated_data.get("count_date") or date.today()
+        notes = validated_data.get("notes", "")
+
+        stock_count = StockCount.objects.create(**validated_data)
+
+        items_counted = 0
+        discrepancies_count = 0
+        total_shortage = ZERO
+        total_surplus = ZERO
+
+        for row in items_data:
+            item_obj = row.get("item")
+            if not item_obj and row.get("item_id"):
+                item_obj = Item.objects.get(pk=row["item_id"])
+            if not item_obj:
+                continue
+
+            branch_stock, _ = BranchStock.objects.select_for_update().get_or_create(
+                branch=branch,
+                item=item_obj,
+                defaults={"quantity": ZERO},
+            )
+
+            sys_qty = Decimal(str(row.get("system_stock") if row.get("system_stock") is not None else branch_stock.quantity))
+            phys_qty = Decimal(str(row.get("physical_count", ZERO)))
+            variance = phys_qty - sys_qty
+
+            StockCountItem.objects.create(
+                stock_count=stock_count,
+                item=item_obj,
+                system_stock=sys_qty,
+                physical_count=phys_qty,
+                variance=variance,
+            )
+
+            items_counted += 1
+            if variance != ZERO:
+                discrepancies_count += 1
+                if variance < ZERO:
+                    total_shortage += variance  # negative value, e.g. -659.25
+                else:
+                    total_surplus += variance   # positive value, e.g. +215
+
+                # Reconcile actual stock balance to match physical count
+                branch_stock.quantity = phys_qty
+                branch_stock.save(update_fields=["quantity"])
+
+                # Log StockMovement audit entry if StockMovement exists in your project
+                if "StockMovement" in globals():
+                    StockMovement.objects.create(
+                        branch=branch,
+                        item=item_obj,
+                        movement_type="ADJUSTMENT",
+                        quantity_change=variance,
+                        reference=f"STOCK-COUNT-{stock_count.id}",
+                        notes=notes or f"Stock take reconciliation ({count_date})",
+                    )
+
+        stock_count.items_counted = items_counted
+        stock_count.discrepancies_count = discrepancies_count
+        stock_count.total_shortage = total_shortage
+        stock_count.total_surplus = total_surplus
+        stock_count.save(
+            update_fields=[
+                "items_counted",
+                "discrepancies_count",
+                "total_shortage",
+                "total_surplus",
+            ]
+        )
+        return stock_count
 
 
 # ============================================================

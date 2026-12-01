@@ -84,6 +84,8 @@ from stocks.models import (
     SaleTransaction,
     StockBatch,
     StockMovement,
+    StockCount,
+    StockCountItem,
     UserRolePermission, 
     default_module_permissions,
     BranchStock,
@@ -110,6 +112,8 @@ from .serializers import (
     UserRegistrationSerializer,
     UserSerializer,
     OtherReceiptSerializer,
+    StockCountSerializer,
+    StockCountItemSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -3628,6 +3632,31 @@ class SaleTransactionViewSet(viewsets.ModelViewSet):
                 {"error": f"Failed to record sale: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+class StockCountViewSet(viewsets.ModelViewSet):
+    serializer_class = StockCountSerializer
+    permission_classes = [permissions.AllowAny]
+
+    def get_queryset(self):
+        qs = StockCount.objects.select_related("branch").prefetch_related("items__item").all()
+        branch_param = (
+            self.request.query_params.get("branch")
+            or self.request.query_params.get("branch_id")
+        )
+        if branch_param and str(branch_param).strip().lower() not in ("all", "null", "undefined", ""):
+            if str(branch_param).isdigit():
+                qs = qs.filter(branch_id=int(branch_param))
+            else:
+                qs = qs.filter(branch__name__iexact=str(branch_param).strip())
+        return qs.order_by("-count_date", "-created_at")
+
+    def perform_create(self, serializer):
+        user = (
+            self.request.user
+            if getattr(self.request, "user", None) and self.request.user.is_authenticated
+            else None
+        )
+        serializer.save(created_by=user)
+
 
 
 class SupplierPaymentViewSet(viewsets.ModelViewSet):

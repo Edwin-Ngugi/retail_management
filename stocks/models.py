@@ -2861,6 +2861,52 @@ class Expense(models.Model):
     def __str__(self):
         branch_name = self.branch.name if self.branch else "General"
         return f"{self.description} - KSh {self.amount} ({branch_name})"
+    
+class StockCount(models.Model):
+    branch = models.ForeignKey(
+        RetailBranch,
+        on_delete=models.CASCADE,
+        related_name="stock_counts",
+    )
+    count_date = models.DateField(default=date.today)
+    notes = models.TextField(blank=True, default="")
+    items_counted = models.PositiveIntegerField(default=0)
+    discrepancies_count = models.PositiveIntegerField(default=0)
+    total_shortage = models.DecimalField(max_digits=12, decimal_places=3, default=ZERO)
+    total_surplus = models.DecimalField(max_digits=12, decimal_places=3, default=ZERO)
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="stock_counts_created",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-count_date", "-created_at"]
+
+    def __str__(self):
+        return f"Stock Count #{self.id} - {self.branch.name} ({self.count_date})"
+
+
+class StockCountItem(models.Model):
+    stock_count = models.ForeignKey(
+        StockCount,
+        on_delete=models.CASCADE,
+        related_name="items",
+    )
+    item = models.ForeignKey(
+        Item,
+        on_delete=models.CASCADE,
+        related_name="stock_count_items",
+    )
+    system_stock = models.DecimalField(max_digits=12, decimal_places=3, default=ZERO)
+    physical_count = models.DecimalField(max_digits=12, decimal_places=3, default=ZERO)
+    variance = models.DecimalField(max_digits=12, decimal_places=3, default=ZERO)
+
+    def __str__(self):
+        return f"{self.item.name}: System {self.system_stock} -> Physical {self.physical_count}"
 
 class OtherReceipt(models.Model):
     class PaymentMethod(models.TextChoices):
