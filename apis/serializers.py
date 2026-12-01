@@ -1046,9 +1046,11 @@ class StockCountSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def create(self, validated_data):
+        from stocks.models import BranchStock
+
         items_data = validated_data.pop("items", [])
-        auditor_name = validated_data.pop("auditor_name", "").strip()
-        validated_data.pop("auto_reconcile", True)
+        auditor_name = (validated_data.pop("auditor_name", "") or "").strip()
+        auto_reconcile = validated_data.pop("auto_reconcile", True)
 
         branch = validated_data["branch"]
         count_date = validated_data.get("count_date") or date.today()
@@ -1072,20 +1074,11 @@ class StockCountSerializer(serializers.ModelSerializer):
             if not item_obj:
                 continue
 
-            pricing, _ = BranchItemPricing.objects.select_for_update().get_or_create(
-                branch=branch,
-                item=item_obj,
-                defaults={
-                    "opening_stock": 0,
-                    "opening_stock_unit_cost_price": ZERO,
-                    "unit_cost_price": ZERO,
-                    "unit_retail_price": ZERO,
-                    "remaining_stock": 0,
-                },
-            )
+            pricing = BranchItemPricing.objects.filter(branch=branch, item=item_obj).first()
+            current_sys = Decimal(str(pricing.remaining_stock)) if pricing else ZERO
 
             raw_sys = row.get("system_stock")
-            sys_qty = Decimal(str(raw_sys if raw_sys is not None else (pricing.remaining_stock or 0)))
+            sys_qty = Decimal(str(raw_sys if raw_sys is not None else current_sys))
             phys_qty = Decimal(str(row.get("physical_count", ZERO)))
             variance = phys_qty - sys_qty
 
@@ -1105,32 +1098,38 @@ class StockCountSerializer(serializers.ModelSerializer):
                 else:
                     total_surplus += variance
 
-                # Reconcile BranchItemPricing stock balance to match physical count
-                pricing.remaining_stock = int(round(float(phys_qty)))
-                pricing.save(update_fields=["remaining_stock"])
+                if auto_reconcile:
+                    # 1. Sync BranchStock table
+                    branch_stock, _ = BranchStock.objects.select_for_update().get_or_create(
+                        branch=branch,
+                        item=item_obj,
+                        defaults={"quantity": max(ZERO, phys_qty)},
+                    )
+                    branch_stock.quantity = max(ZERO, phys_qty)
+                    branch_stock.save()
 
-                # Log StockMovement audit entry using project's StockMovement fields
-                movement_type = (
-                    StockMovement.MovementType.ADJUSTMENT_IN
-                    if variance > ZERO
-                    else StockMovement.MovementType.ADJUSTMENT_OUT
-                )
-                sm_kwargs = {
-                    "branch": branch,
-                    "item": item_obj,
-                    "movement_type": movement_type,
-                    "quantity": abs(variance),
-                    "unit_cost_price": _money(pricing.unit_cost_price),
-                }
-                if user:
-                    sm_kwargs["created_by"] = user
-                sm_field_names = {f.name for f in StockMovement._meta.get_fields()}
-                if "reference" in sm_field_names:
-                    sm_kwargs["reference"] = f"STOCK-COUNT-{stock_count.id}"
-                if "notes" in sm_field_names:
-                    sm_kwargs["notes"] = notes or f"Stock take reconciliation ({count_date})"
+                    # 2. Record StockMovement (drives BranchItemPricing.remaining_stock & WAC)
+                    movement_type = (
+                        StockMovement.MovementType.ADJUSTMENT_IN
+                        if variance > ZERO
+                        else StockMovement.MovementType.ADJUSTMENT_OUT
+                    )
+                    StockMovement.objects.create(
+                        branch=branch,
+                        item=item_obj,
+                        movement_type=movement_type,
+                        quantity=abs(variance),
+                        unit_cost_price=_money(pricing.unit_cost_price) if pricing else ZERO,
+                        date=count_date,
+                        reference=f"STOCK-COUNT-{stock_count.id}",
+                        reference_id=stock_count.id,
+                        notes=notes or f"Stock take reconciliation ({count_date})",
+                        created_by=user,
+                    )
 
-                StockMovement.objects.create(**sm_kwargs)
+                    # 3. Recalculate WAC & update BranchItemPricing
+                    if pricing:
+                        recalculate_wac_sales_cost(branch, item_obj)
 
         stock_count.items_counted = items_counted
         stock_count.discrepancies_count = discrepancies_count
