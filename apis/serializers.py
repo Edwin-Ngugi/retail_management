@@ -14,6 +14,7 @@ from analytics.services import AnalyticsService
 
 from stocks.models import (
     BranchItemPricing,
+    BranchStock,
     CreditRepayment,
     Customer,
     CustomerReturn,
