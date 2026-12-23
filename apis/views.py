@@ -1235,11 +1235,45 @@ class CreditRepaymentViewSet(viewsets.ModelViewSet):
 
         return queryset
 
+    @staticmethod
+    def _compute_credit_metrics(sale):
+        repaid_amt = ZERO
+        repayment_rel = getattr(sale, "repayments", None)
+        if repayment_rel is not None:
+            try:
+                repaid_amt = sum(
+                    (quantize_money(getattr(rep, "amount", ZERO) or ZERO) for rep in repayment_rel.all()),
+                    ZERO,
+                )
+            except Exception:
+                repaid_amt = ZERO
+
+        split_records = list(sale.split_payments.all())
+        credit_splits = [
+            sp for sp in split_records
+            if str(getattr(sp, "method", "")).upper() == "CREDIT"
+        ]
+
+        if credit_splits:
+            credit_amt = sum(
+                (quantize_money(sp.amount or ZERO) for sp in credit_splits),
+                ZERO,
+            )
+        else:
+            sale_total = quantize_money(getattr(sale, "total_amount", ZERO) or ZERO)
+            recorded_paid = quantize_money(getattr(sale, "amount_paid", ZERO) or ZERO)
+            # Back out post-sale CreditRepayments so they are not subtracted twice
+            upfront_paid = max(ZERO, recorded_paid - repaid_amt)
+            credit_amt = max(ZERO, sale_total - upfront_paid)
+
+        balance_due = max(ZERO, credit_amt - repaid_amt)
+        return credit_amt, repaid_amt, balance_due
+
     @action(detail=False, methods=["get"], url_path="lookup")
     def lookup_invoice(self, request):
         """
         Fast lookup endpoint for invoice search in Customer Receipts view.
-        Queries genuine credit SaleTransaction records and deducts CreditRepayments.
+        Queries genuine credit / partially paid SaleTransaction records and deducts CreditRepayments.
         """
         query = str(request.query_params.get("q", "")).strip()
         branch_param = request.query_params.get("branch") or request.query_params.get("branch_id")
@@ -1250,14 +1284,17 @@ class CreditRepaymentViewSet(viewsets.ModelViewSet):
         raw_clean = query.upper().replace("INV", "").replace("REC", "").replace("#", "").strip()
         with_spaces = raw_clean.replace("_", " ").replace("-", " ")
         with_underscores = raw_clean.replace(" ", "_").replace("-", "_")
+        with_hyphens = raw_clean.replace(" ", "-").replace("_", "-")
 
         search_filter = (
             Q(receipt_number__icontains=f"INV {with_spaces}") |
             Q(receipt_number__icontains=f"INV_{with_underscores}") |
+            Q(receipt_number__icontains=f"INV-{with_hyphens}") |
             Q(receipt_number__icontains=query) |
             Q(receipt_number__icontains=raw_clean) |
             Q(receipt_number__icontains=with_spaces) |
             Q(receipt_number__icontains=with_underscores) |
+            Q(receipt_number__icontains=with_hyphens) |
             Q(customer_name__icontains=query) |
             Q(customer__name__icontains=query)
         )
@@ -1266,6 +1303,8 @@ class CreditRepaymentViewSet(viewsets.ModelViewSet):
             Q(payment_method=SaleTransaction.PaymentMethod.CREDIT)
             | Q(payment_method__iexact="CREDIT")
             | Q(split_payments__method__iexact="CREDIT")
+            | Q(receipt_number__istartswith="INV")
+            | Q(repayments__isnull=False)
         )
 
         sales_qs = (
@@ -1283,36 +1322,8 @@ class CreditRepaymentViewSet(viewsets.ModelViewSet):
                 sales_qs = sales_qs.filter(branch__name__iexact=clean_branch)
 
         results = []
-        for sale in sales_qs.order_by("-sale_date")[:15]:
-            repaid_amt = ZERO
-            repayment_rel = getattr(sale, "repayments", None)
-            if repayment_rel is not None:
-                try:
-                    repaid_amt = sum(
-                        (quantize_money(getattr(rep, "amount", ZERO) or ZERO) for rep in repayment_rel.all()),
-                        ZERO,
-                    )
-                except Exception:
-                    repaid_amt = ZERO
-
-            split_records = list(sale.split_payments.all())
-            if str(sale.payment_method).upper() == "SPLIT" or split_records:
-                credit_amt = sum(
-                    (
-                        quantize_money(sp.amount or ZERO)
-                        for sp in split_records
-                        if str(getattr(sp, "method", "")).upper() == "CREDIT"
-                    ),
-                    ZERO,
-                )
-            else:
-                sale_total = quantize_money(getattr(sale, "total_amount", ZERO) or ZERO)
-                recorded_paid = quantize_money(getattr(sale, "amount_paid", ZERO) or ZERO)
-                # Back out post-sale CreditRepayments so they are not subtracted twice
-                upfront_paid = max(ZERO, recorded_paid - repaid_amt)
-                credit_amt = max(ZERO, sale_total - upfront_paid)
-
-            balance_due = max(ZERO, credit_amt - repaid_amt)
+        for sale in sales_qs.order_by("-sale_date", "-id"):
+            credit_amt, repaid_amt, balance_due = self._compute_credit_metrics(sale)
 
             if balance_due <= ZERO and not query.upper().startswith("INV"):
                 continue
@@ -1327,6 +1338,9 @@ class CreditRepaymentViewSet(viewsets.ModelViewSet):
                 "balance_due": float(balance_due),
                 "sale_date": sale.sale_date.strftime("%Y-%m-%d") if hasattr(sale, "sale_date") and hasattr(sale.sale_date, "strftime") else str(getattr(sale, "sale_date", "")),
             })
+
+            if len(results) >= 15:
+                break
 
         return Response(results, status=status.HTTP_200_OK)
 
@@ -1359,7 +1373,7 @@ class CreditRepaymentViewSet(viewsets.ModelViewSet):
             if transaction_id:
                 transaction_obj = (
                     SaleTransaction.objects.select_for_update()
-                    .prefetch_related("split_payments")
+                    .prefetch_related("split_payments", "repayments")
                     .filter(pk=transaction_id)
                     .first()
                 )
@@ -1422,29 +1436,7 @@ class CreditRepaymentViewSet(viewsets.ModelViewSet):
 
             # Guard against overpaying a linked credit invoice
             if transaction_obj is not None:
-                already_repaid = (
-                    CreditRepayment.objects.filter(transaction=transaction_obj)
-                    .aggregate(total=Coalesce(Sum("amount"), ZERO))["total"]
-                )
-                already_repaid = quantize_money(already_repaid)
-
-                split_records = list(transaction_obj.split_payments.all())
-                if str(transaction_obj.payment_method).upper() == "SPLIT" or split_records:
-                    original_credit = sum(
-                        (
-                            quantize_money(sp.amount or ZERO)
-                            for sp in split_records
-                            if str(getattr(sp, "method", "")).upper() == "CREDIT"
-                        ),
-                        ZERO,
-                    )
-                else:
-                    sale_total = quantize_money(transaction_obj.total_amount or ZERO)
-                    recorded_paid = quantize_money(transaction_obj.amount_paid or ZERO)
-                    upfront_paid = max(ZERO, recorded_paid - already_repaid)
-                    original_credit = max(ZERO, sale_total - upfront_paid)
-
-                remaining_due = max(ZERO, original_credit - already_repaid)
+                _credit_amt, _repaid_amt, remaining_due = self._compute_credit_metrics(transaction_obj)
                 if effective_payment_total > remaining_due:
                     return Response(
                         {
